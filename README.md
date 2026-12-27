@@ -2,6 +2,10 @@
 
 ScrcpyX 是一个本机运行的 Android 设备控制台，使用内置 ADB 管理 USB / Wi‑Fi 设备，并调用 scrcpy 镜像屏幕、转发音频、键盘和录制。
 
+![ScrcpyX 设备管理界面](screenshots/devices.png)
+
+截图来自开发预览，设备名称和序列号均为示例数据；示例 IP 使用文档保留网段。
+
 ## 启动
 
 需要 macOS、Node.js 22.12+、Xcode Command Line Tools。首次安装：

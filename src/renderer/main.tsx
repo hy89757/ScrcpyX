@@ -37,8 +37,8 @@ const isPreview = import.meta.env.DEV && !window.freeControl;
 
 if (isPreview) {
   const previewDevices: AndroidDevice[] = [
-    { serial: 'R5CT1234ABC', model: 'Pixel 8 Pro', product: 'husky', connection: 'usb', state: 'device', alias: 'Pixel 8 Pro', lastSeen: Date.now() },
-    { serial: '192.168.1.42:5555', model: 'Xiaomi 14', product: 'houji', connection: 'wifi', state: 'device', alias: '小米 14', lastSeen: Date.now() },
+    { serial: 'DEMO-USB-0001', model: 'Android Device', product: 'demo-usb', connection: 'usb', state: 'device', alias: 'USB 示例设备', lastSeen: Date.now() },
+    { serial: '203.0.113.42:5555', model: 'Android Device', product: 'demo-wifi', connection: 'wifi', state: 'device', alias: 'Wi-Fi 示例设备', lastSeen: Date.now() },
   ];
   window.freeControl = {
     getRuntimeInfo: async () => ({
@@ -59,8 +59,8 @@ if (isPreview) {
     disconnectDevice: async () => undefined,
     disconnectAll: async () => undefined,
     enableTcpip: async (_serial, port) => `restarting in TCP mode port: ${port}`,
-    discoverDevices: async () => [{ ip: '192.168.1.42', port: 5555, open: true, source: 'mdns', label: 'demo' }],
-    scanPorts: async () => [{ ip: '192.168.1.42', port: 5555, open: true, source: 'scan' }],
+    discoverDevices: async () => [{ ip: '203.0.113.42', port: 5555, open: true, source: 'mdns', label: 'demo' }],
+    scanPorts: async () => [{ ip: '203.0.113.42', port: 5555, open: true, source: 'scan' }],
     startScrcpy: async () => 12345,
     stopScrcpy: async () => undefined,
     onScrcpyExit: () => () => undefined,
@@ -107,9 +107,9 @@ function readSettings(): ScrcpySettings {
 
 function getAddress(): string {
   try {
-    return localStorage.getItem(SCAN_NETWORK_KEY) ?? '192.168.1.0/24';
+    return localStorage.getItem(SCAN_NETWORK_KEY) ?? '203.0.113.0/24';
   } catch {
-    return '192.168.1.0/24';
+    return '203.0.113.0/24';
   }
 }
 
