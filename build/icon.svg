@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="background" x1="80" y1="64" x2="944" y2="960" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#142344"/>
+      <stop offset="1" stop-color="#342278"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="560" y1="265" x2="851" y2="701" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#43D8E8"/>
+      <stop offset="1" stop-color="#5777FF"/>
+    </linearGradient>
+    <linearGradient id="phone" x1="244" y1="215" x2="594" y2="824" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F6FBFF"/>
+      <stop offset="1" stop-color="#B8C9F3"/>
+    </linearGradient>
+    <filter id="shadow" x="137" y="153" width="775" height="744" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="24"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="url(#background)"/>
+  <circle cx="823" cy="197" r="206" fill="#7167FF" fill-opacity=".14"/>
+  <circle cx="190" cy="862" r="252" fill="#24C9E0" fill-opacity=".10"/>
+  <g filter="url(#shadow)" opacity=".4">
+    <rect x="486" y="260" width="374" height="476" rx="54" fill="#050C20"/>
+    <rect x="240" y="214" width="360" height="620" rx="76" fill="#050C20"/>
+  </g>
+  <rect x="472" y="246" width="390" height="486" rx="58" fill="#D9E6FF"/>
+  <rect x="500" y="274" width="334" height="420" rx="34" fill="url(#screen)"/>
+  <path d="M610 786h116" stroke="#D9E6FF" stroke-width="28" stroke-linecap="round"/>
+  <rect x="224" y="198" width="360" height="628" rx="78" fill="url(#phone)"/>
+  <rect x="254" y="268" width="300" height="474" rx="34" fill="#152B50"/>
+  <path d="M348 231h112" stroke="#7383A5" stroke-width="18" stroke-linecap="round"/>
+  <circle cx="404" cy="782" r="18" fill="#8293B8"/>
+  <path d="m373 479 104 60-104 60z" fill="#42D8E8"/>
+  <path d="M628 412h104M680 360l52 52-52 52" fill="none" stroke="#E9FDFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
