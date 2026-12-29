@@ -2,7 +2,10 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { AppUpdateInfo, ScrcpyXApi, ScrcpySettings } from '../shared/types';
 
 const api: ScrcpyXApi = {
+  getDiagnosticLogPath: () => ipcRenderer.invoke('diagnostic-log-path'),
+  openDiagnosticLog: () => ipcRenderer.invoke('diagnostic-log-open'),
   getRuntimeInfo: () => ipcRenderer.invoke('runtime-info'),
+  detectScanNetwork: () => ipcRenderer.invoke('network-detect-scan-cidr'),
   listDevices: () => ipcRenderer.invoke('devices-list'),
   setDeviceAlias: (serial, alias) => ipcRenderer.invoke('device-alias', serial, alias),
   connectWifi: (address) => ipcRenderer.invoke('wifi-connect', address),

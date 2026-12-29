@@ -53,7 +53,10 @@ export interface AppUpdateInfo {
 }
 
 export interface ScrcpyXApi {
+  getDiagnosticLogPath(): Promise<string>;
+  openDiagnosticLog(): Promise<void>;
   getRuntimeInfo(): Promise<RuntimeInfo>;
+  detectScanNetwork(): Promise<string>;
   listDevices(): Promise<AndroidDevice[]>;
   setDeviceAlias(serial: string, alias: string): Promise<void>;
   connectWifi(address: string): Promise<string>;

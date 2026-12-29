@@ -1,7 +1,9 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import { spawn, execFile } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
 import { createConnection, isIP, type Socket } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import path from 'node:path';
@@ -31,6 +33,8 @@ const scrcpyExitPromises = new Map<string, Promise<void>>();
 let mainWindow: BrowserWindow | null = null;
 let preferencePath = '';
 let appUpdateDownloaded = false;
+let lastDeviceSummary: string | null = null;
+let adbServerRestart: Promise<void> | null = null;
 
 function sendAppUpdate(update: AppUpdateInfo): void {
   mainWindow?.webContents.send('app-update-status', update);
@@ -66,6 +70,41 @@ function setupAppUpdater(): void {
 
 function appDataPath(...parts: string[]): string {
   return path.join(app.getPath('userData'), ...parts);
+}
+
+function diagnosticLogPath(): string {
+  return appDataPath('logs', 'scrcpyx.log');
+}
+
+function summarizeDiagnosticError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, (address) => `${address.split('.').slice(0, 3).join('.')}.x`)
+    .replace(/\b(?:[a-f\d]{1,4}:){2,}[a-f\d:.%]+\b/gi, '[IPv6]')
+    .slice(0, 400);
+}
+
+function maskDiagnosticEndpoint(address: string): string {
+  const match = address.match(/^\[([^\]]+)\]:(\d+)$/) ?? address.match(/^([^:]+):(\d+)$/);
+  if (!match) return '[invalid endpoint]';
+  const ip = match[1];
+  if (isIP(ip) === 4) return `${ip.split('.').slice(0, 3).join('.')}.x:${match[2]}`;
+  if (isIP(ip) === 6) return `[IPv6]:${match[2]}`;
+  return '[invalid endpoint]';
+}
+
+function writeDiagnosticLog(event: string, details: Record<string, unknown> = {}): void {
+  try {
+    const file = diagnosticLogPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify({
+      time: new Date().toISOString(),
+      event,
+      ...details,
+    })}\n`, 'utf8');
+  } catch (error) {
+    console.error('Unable to write diagnostic log:', error);
+  }
 }
 
 function loadPreferences(): void {
@@ -132,6 +171,21 @@ async function run(binary: string, args: string[], timeout = 15_000): Promise<st
   }
 }
 
+async function restartAdbServer(binary: string): Promise<void> {
+  if (!adbServerRestart) {
+    adbServerRestart = (async () => {
+      await run(binary, ['kill-server'], 10_000);
+      await run(binary, ['start-server'], 15_000);
+    })();
+  }
+  const restart = adbServerRestart;
+  try {
+    await restart;
+  } finally {
+    if (adbServerRestart === restart) adbServerRestart = null;
+  }
+}
+
 function adbPath(): string {
   const binary = findBinary('adb');
   if (!binary) throw new Error('找不到 ADB。请在“运行环境”中下载官方 Platform Tools，或把 adb 加入 PATH。');
@@ -188,8 +242,14 @@ async function getRuntimeInfo(): Promise<RuntimeInfo> {
 }
 
 async function listDevices(): Promise<AndroidDevice[]> {
-  const output = await run(adbPath(), ['devices', '-l']);
-  return output
+  let output: string;
+  try {
+    output = await run(adbPath(), ['devices', '-l']);
+  } catch (error) {
+    writeDiagnosticLog('devices-list-error', { error: summarizeDiagnosticError(error) });
+    throw error;
+  }
+  const devices = output
     .split(/\r?\n/)
     .slice(1)
     .map((line) => line.trim())
@@ -214,6 +274,21 @@ async function listDevices(): Promise<AndroidDevice[]> {
         lastSeen: Date.now(),
       };
     });
+  const states = devices.reduce<Record<string, number>>((counts, device) => {
+    counts[device.state] = (counts[device.state] ?? 0) + 1;
+    return counts;
+  }, {});
+  const details = {
+    usbCount: devices.filter((device) => device.connection === 'usb').length,
+    wifiCount: devices.filter((device) => device.connection === 'wifi').length,
+    states,
+  };
+  const summary = JSON.stringify(details);
+  if (summary !== lastDeviceSummary) {
+    writeDiagnosticLog('devices-list-changed', details);
+    lastDeviceSummary = summary;
+  }
+  return devices;
 }
 
 async function assertConnected(serial: string): Promise<void> {
@@ -315,8 +390,10 @@ async function scanPorts(cidr: string, mode: PortScanMode = 'common'): Promise<S
 function parseMdnsServices(output: string): ScanResult[] {
   const found = new Map<string, ScanResult>();
   for (const line of output.split(/\r?\n/)) {
-    if (!line.includes('_adb-tls-connect._tcp')) continue;
-    const columns = line.trim().split(/\t+|\s{2,}/);
+    // 兼容两类广播：Android 11+ 无线调试的 _adb-tls-connect._tcp，以及传统 5555 端口调试的 _adb._tcp。
+    // _adb-tls-pairing._tcp 是配对端口，不能用于连接，需要排除。
+    if (!/(?:^|[.\s])_adb(?:-tls-connect)?\._tcp(?:[.\s]|$)/.test(line)) continue;
+    const columns = line.trim().split(/\s+/);
     if (columns.length < 2) continue;
     const endpoint = columns[columns.length - 1];
     const match = endpoint.match(/^(\[[0-9a-fA-F:.]+\]|[\d.]+):(\d{1,5})$/);
@@ -331,22 +408,229 @@ function parseMdnsServices(output: string): ScanResult[] {
   return Array.from(found.values());
 }
 
+function captureForDuration(binary: string, args: string[], duration: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, args, { windowsHide: true });
+    let output = '';
+    let timedOut = false;
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => { output += chunk; });
+    child.stderr.on('data', (chunk: string) => { output += chunk; });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+    }, duration);
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        resolve(output.trim());
+      } else if (code === 0) {
+        resolve(output.trim());
+      } else {
+        reject(new Error(output.trim() || `${binary} exited with ${signal ?? `code ${code}`}`));
+      }
+    });
+  });
+}
+
+function parseDnsSdInstances(output: string, serviceType: string): string[] {
+  const found = new Set<string>();
+  for (const line of output.split(/\r?\n/)) {
+    const columns = line.trim().split(/\s+/);
+    const addIndex = columns.indexOf('Add');
+    if (addIndex < 0 || columns[addIndex + 4]?.replace(/\.$/, '') !== serviceType) continue;
+    const instance = columns.slice(addIndex + 5).join(' ');
+    if (instance) found.add(instance);
+  }
+  return Array.from(found);
+}
+
+async function discoverWithBonjour(): Promise<ScanResult[]> {
+  if (process.platform !== 'darwin') {
+    writeDiagnosticLog('bonjour-skipped', { reason: 'unsupported-platform' });
+    return [];
+  }
+  const serviceTypes = ['_adb-tls-connect._tcp', '_adb._tcp'];
+  const browseStarted = Date.now();
+  const browseResults = await Promise.all(serviceTypes.map(async (serviceType) => ({
+    serviceType,
+    instances: parseDnsSdInstances(
+      await captureForDuration('/usr/bin/dns-sd', ['-B', serviceType, 'local.'], 1_200),
+      serviceType,
+    ),
+  })));
+  for (const { serviceType, instances } of browseResults) {
+    writeDiagnosticLog('bonjour-browse-complete', {
+      serviceType,
+      serviceCount: instances.length,
+      durationMs: Date.now() - browseStarted,
+    });
+  }
+  const services = browseResults.flatMap(({ serviceType, instances }) =>
+    instances.map((instance) => ({ serviceType, instance })));
+  const results = await Promise.all(services.map(async ({ serviceType, instance }) => {
+    const resolveStarted = Date.now();
+    let output: string;
+    try {
+      output = await captureForDuration(
+        '/usr/bin/dns-sd',
+        ['-L', instance, serviceType, 'local.'],
+        1_200,
+      );
+    } catch (error) {
+      writeDiagnosticLog('bonjour-resolve-error', {
+        serviceType,
+        durationMs: Date.now() - resolveStarted,
+        error: summarizeDiagnosticError(error),
+      });
+      throw error;
+    }
+    const endpoint = output.match(/can be reached at\s+(\S+):(\d+)\b/);
+    if (!endpoint) {
+      writeDiagnosticLog('bonjour-resolve-empty', {
+        serviceType,
+        durationMs: Date.now() - resolveStarted,
+      });
+      return [];
+    }
+    const port = Number(endpoint[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      writeDiagnosticLog('bonjour-resolve-invalid-port', { serviceType });
+      return [];
+    }
+    const addresses = await lookup(endpoint[1].replace(/\.$/, ''), { all: true, family: 4 })
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOTFOUND' || error.code === 'EAI_AGAIN') {
+          writeDiagnosticLog('bonjour-address-unresolved', {
+            serviceType,
+            durationMs: Date.now() - resolveStarted,
+            errorCode: error.code,
+          });
+          return [];
+        }
+        throw error;
+      });
+    const label = instance.replace(/^adb-/, '').replace(/-[A-Za-z0-9]{6,}$/, '');
+    const resolved = addresses.map(({ address }) => ({
+      ip: address,
+      port,
+      open: true,
+      source: 'mdns' as const,
+      label,
+    }));
+    writeDiagnosticLog('bonjour-resolve-complete', {
+      serviceType,
+      addressCount: resolved.length,
+      port,
+      durationMs: Date.now() - resolveStarted,
+    });
+    return resolved;
+  }));
+  const unique = new Map<string, ScanResult>();
+  for (const result of results.flat()) unique.set(`${result.ip}:${result.port}`, result);
+  writeDiagnosticLog('bonjour-discovery-complete', {
+    serviceCount: services.length,
+    resultCount: unique.size,
+    durationMs: Date.now() - browseStarted,
+  });
+  return Array.from(unique.values());
+}
+
+const PRIVATE_LAN_PREFIX = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
+
+function detectLanCidr(): string {
+  const interfaces = networkInterfaces();
+  const candidates: Array<{ cidr: string; score: number }> = [];
+  for (const [name, entries] of Object.entries(interfaces)) {
+    for (const entry of entries ?? []) {
+      if (entry.family !== 'IPv4' || !entry.address || !entry.netmask) continue;
+      if (entry.address.startsWith('127.') || entry.address.startsWith('169.254.')) continue;
+      const mask = ipv4ToNumber(entry.netmask);
+      let prefix = 0;
+      for (let bit = 31; bit >= 0; bit -= 1) {
+        if (((mask >>> bit) & 1) === 1) prefix += 1;
+        else break;
+      }
+      // 高位连续为 1、低位全为 0 才是合法网段掩码，否则跳过该接口。
+      const expectedMask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+      if (prefix === 0 || expectedMask !== mask) continue;
+      // 扫描上限 512 个地址，掩码不足 /23 时收敛到 /23，避免超出单次扫描规模。
+      const clamped = Math.max(prefix, 23);
+      const clampedMask = (0xffffffff << (32 - clamped)) >>> 0;
+      const network = numberToIpv4((ipv4ToNumber(entry.address) & clampedMask) >>> 0);
+      const score = PRIVATE_LAN_PREFIX.test(entry.address) ? 100 : 1;
+      candidates.push({ cidr: `${network}/${clamped}`, score: score - (/^(en|eth)/.test(name) ? 0 : 10) });
+    }
+  }
+  candidates.sort((left, right) => right.score - left.score);
+  return candidates[0]?.cidr ?? '';
+}
+
 async function discoverDevices(): Promise<ScanResult[]> {
-  const adb = adbPath();
+  const started = Date.now();
+  writeDiagnosticLog('wireless-discovery-start', { platform: process.platform });
+  let adb: string;
+  try {
+    adb = adbPath();
+  } catch (error) {
+    writeDiagnosticLog('wireless-discovery-adb-unavailable', { error: summarizeDiagnosticError(error) });
+    throw error;
+  }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let output = '';
+    const attemptStarted = Date.now();
     try {
       output = await run(adb, ['mdns', 'services'], 6_000);
     } catch (error) {
+      writeDiagnosticLog('adb-mdns-error', {
+        attempt: attempt + 1,
+        durationMs: Date.now() - attemptStarted,
+        error: summarizeDiagnosticError(error),
+      });
       if (attempt === 1) throw new Error(`无线调试发现不可用：${(error as Error).message}`);
       await new Promise((resolve) => setTimeout(resolve, 2_500));
       continue;
     }
     const results = parseMdnsServices(output);
-    if (results.length > 0) return results;
+    writeDiagnosticLog('adb-mdns-complete', {
+      attempt: attempt + 1,
+      resultCount: results.length,
+      durationMs: Date.now() - attemptStarted,
+    });
+    if (results.length > 0) {
+      writeDiagnosticLog('wireless-discovery-complete', {
+        source: 'adb-mdns',
+        resultCount: results.length,
+        durationMs: Date.now() - started,
+      });
+      return results;
+    }
     await new Promise((resolve) => setTimeout(resolve, 2_500));
   }
-  return [];
+  const fallbackStarted = Date.now();
+  writeDiagnosticLog('bonjour-fallback-start');
+  try {
+    const results = await discoverWithBonjour();
+    writeDiagnosticLog('wireless-discovery-complete', {
+      source: 'bonjour',
+      resultCount: results.length,
+      fallbackDurationMs: Date.now() - fallbackStarted,
+      durationMs: Date.now() - started,
+    });
+    return results;
+  } catch (error) {
+    writeDiagnosticLog('wireless-discovery-error', {
+      source: 'bonjour',
+      durationMs: Date.now() - started,
+      error: summarizeDiagnosticError(error),
+    });
+    throw error;
+  }
 }
 
 function validateScrcpySettings(settings: ScrcpySettings): ScrcpySettings {
@@ -730,7 +1014,14 @@ async function installAdbUpdate(): Promise<string> {
 }
 
 function registerIpc(): void {
+  ipcMain.handle('diagnostic-log-path', () => diagnosticLogPath());
+  ipcMain.handle('diagnostic-log-open', async () => {
+    writeDiagnosticLog('diagnostic-log-open');
+    const error = await shell.openPath(diagnosticLogPath());
+    if (error) throw new Error(error);
+  });
   ipcMain.handle('runtime-info', getRuntimeInfo);
+  ipcMain.handle('network-detect-scan-cidr', () => detectLanCidr());
   ipcMain.handle('devices-list', listDevices);
   ipcMain.handle('device-alias', async (_event, serial: string, alias: string) => {
     validateSerial(serial);
@@ -740,10 +1031,54 @@ function registerIpc(): void {
     savePreferences();
   });
   ipcMain.handle('wifi-connect', async (_event, address: string) => {
-    const safeAddress = validateAddress(address);
-    const output = await run(adbPath(), ['connect', safeAddress]);
-    if (/unable to connect|failed|cannot connect/i.test(output)) throw new Error(output);
-    return output;
+    const started = Date.now();
+    let endpoint = '[invalid endpoint]';
+    try {
+      const safeAddress = validateAddress(address);
+      const adb = adbPath();
+      endpoint = maskDiagnosticEndpoint(safeAddress);
+      writeDiagnosticLog('wifi-connect-start', { endpoint });
+      const connect = async () => {
+        const output = await run(adb, ['connect', safeAddress]);
+        if (/unable to connect|failed|cannot connect/i.test(output)) throw new Error(output);
+        return output;
+      };
+      let output: string;
+      let recoveredAdbServer = false;
+      try {
+        output = await connect();
+      } catch (error) {
+        if (!/no route to host/i.test(summarizeDiagnosticError(error))) throw error;
+        const recoveryStarted = Date.now();
+        writeDiagnosticLog('wifi-connect-adb-recovery-start', { endpoint });
+        try {
+          await restartAdbServer(adb);
+          writeDiagnosticLog('wifi-connect-adb-restarted', { durationMs: Date.now() - recoveryStarted });
+          output = await connect();
+          recoveredAdbServer = true;
+          writeDiagnosticLog('wifi-connect-adb-recovery-complete', {
+            endpoint,
+            durationMs: Date.now() - recoveryStarted,
+          });
+        } catch (recoveryError) {
+          writeDiagnosticLog('wifi-connect-adb-recovery-error', {
+            endpoint,
+            durationMs: Date.now() - recoveryStarted,
+            error: summarizeDiagnosticError(recoveryError),
+          });
+          throw recoveryError;
+        }
+      }
+      writeDiagnosticLog('wifi-connect-complete', { endpoint, durationMs: Date.now() - started });
+      return recoveredAdbServer ? `已自动重启 ADB 服务并重试。${output}` : output;
+    } catch (error) {
+      writeDiagnosticLog('wifi-connect-error', {
+        endpoint,
+        durationMs: Date.now() - started,
+        error: summarizeDiagnosticError(error),
+      });
+      throw error;
+    }
   });
   ipcMain.handle('device-disconnect', async (_event, serial: string) => {
     validateSerial(serial);
@@ -765,8 +1100,30 @@ function registerIpc(): void {
     return run(adbPath(), ['-s', serial, 'tcpip', String(checkedPort)], 20_000);
   });
   ipcMain.handle('devices-discover', () => discoverDevices());
-  ipcMain.handle('ports-scan', (_event, cidr: string, mode?: string) =>
-    scanPorts(cidr, mode === 'full' ? 'full' : 'common'));
+  ipcMain.handle('ports-scan', async (_event, cidr: string, mode?: string) => {
+    const started = Date.now();
+    const scanMode = mode === 'full' ? 'full' : 'common';
+    writeDiagnosticLog('port-scan-start', {
+      mode: scanMode,
+      inputType: cidr.includes('/') ? 'cidr' : 'address-range',
+    });
+    try {
+      const results = await scanPorts(cidr, scanMode);
+      writeDiagnosticLog('port-scan-complete', {
+        mode: scanMode,
+        resultCount: results.length,
+        durationMs: Date.now() - started,
+      });
+      return results;
+    } catch (error) {
+      writeDiagnosticLog('port-scan-error', {
+        mode: scanMode,
+        durationMs: Date.now() - started,
+        error: summarizeDiagnosticError(error),
+      });
+      throw error;
+    }
+  });
   ipcMain.handle('scrcpy-start', async (_event, serial: string, settings: ScrcpySettings) => {
     await assertConnected(serial);
     return startScrcpy(serial, settings);
@@ -827,6 +1184,7 @@ function createWindow(): void {
 }
 
 app.whenReady().then(() => {
+  writeDiagnosticLog('app-start', { version: app.getVersion(), platform: process.platform });
   loadPreferences();
   registerIpc();
   setupAppUpdater();

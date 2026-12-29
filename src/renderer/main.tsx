@@ -41,6 +41,8 @@ if (isPreview) {
     { serial: '203.0.113.42:5555', model: 'Android Device', product: 'demo-wifi', connection: 'wifi', state: 'device', alias: 'Wi-Fi 示例设备', lastSeen: Date.now() },
   ];
   window.freeControl = {
+    getDiagnosticLogPath: async () => '/tmp/scrcpyx.log',
+    openDiagnosticLog: async () => undefined,
     getRuntimeInfo: async () => ({
       adbPath: '/opt/homebrew/bin/adb',
       adbVersion: 'Android Debug Bridge version 1.0.41\nVersion 35.0.2-12147458',
@@ -50,6 +52,7 @@ if (isPreview) {
       managedScrcpyPath: '~/.config/scrcpyx/platform-tools/scrcpy/scrcpy',
       platform: 'darwin',
     }),
+    detectScanNetwork: async () => '203.0.113.0/24',
     listDevices: async () => previewDevices,
     setDeviceAlias: async (serial, alias) => {
       const device = previewDevices.find((item) => item.serial === serial);
@@ -107,10 +110,12 @@ function readSettings(): ScrcpySettings {
 
 function getAddress(): string {
   try {
-    return localStorage.getItem(SCAN_NETWORK_KEY) ?? '203.0.113.0/24';
+    const saved = localStorage.getItem(SCAN_NETWORK_KEY);
+    if (saved && !saved.startsWith('203.0.113.')) return saved;
   } catch {
-    return '203.0.113.0/24';
+    // 忽略读取失败，稍后由本机网卡检测填充。
   }
+  return '';
 }
 
 function readSavedAddresses(): string[] {
@@ -152,6 +157,7 @@ function App() {
   const [sortBy, setSortBy] = useState<'connection' | 'name'>('connection');
   const [toast, setToast] = useState('');
   const [logs, setLogs] = useState<string[]>([]);
+  const [diagnosticLogPath, setDiagnosticLogPath] = useState('');
   const [adbMessage, setAdbMessage] = useState('');
   const [scrcpyMessage, setScrcpyMessage] = useState('');
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo>({
@@ -222,7 +228,30 @@ function App() {
   }, [savedAddresses]);
 
   useEffect(() => {
-    localStorage.setItem(SCAN_NETWORK_KEY, scanNetwork);
+    if (activeSection !== 'more') return;
+    void window.freeControl.getDiagnosticLogPath()
+      .then(setDiagnosticLogPath)
+      .catch((error) => notify((error as Error).message));
+  }, [activeSection, notify]);
+
+  useEffect(() => {
+    if (scanNetwork) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const detected = await window.freeControl?.detectScanNetwork();
+        if (!cancelled && detected) setScanNetwork(detected);
+      } catch {
+        // 检测失败时保持为空，由用户手动填写。
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [scanNetwork]);
+
+  useEffect(() => {
+    if (scanNetwork) localStorage.setItem(SCAN_NETWORK_KEY, scanNetwork);
   }, [scanNetwork]);
 
   const updateSetting = <K extends keyof ScrcpySettings>(key: K, value: ScrcpySettings[K]) => {
@@ -278,6 +307,14 @@ function App() {
     }
   };
 
+  const resolveScanNetwork = async (): Promise<string> => {
+    if (scanNetwork.trim()) return scanNetwork.trim();
+    const detected = await window.freeControl.detectScanNetwork();
+    if (!detected) throw new Error('未能自动识别本机网段，请手动填写，例如 192.168.1.0/24。');
+    setScanNetwork(detected);
+    return detected;
+  };
+
   const runPortScan = async () => {
     setBusy(true);
     setScanResults([]);
@@ -303,7 +340,8 @@ function App() {
           ? `已通过无线调试广播发现 ${discovered.length} 台设备，可直接点击连接。`
           : '未发现广播中的设备，将继续端口扫描。',
       );
-      const results = await window.freeControl.scanPorts(scanNetwork, scanMode);
+      const network = await resolveScanNetwork();
+      const results = await window.freeControl.scanPorts(network, scanMode);
       collect(results);
       const list = Array.from(merged.values());
       setScanResults(list);
@@ -325,7 +363,7 @@ function App() {
       setDiscoverNote(
         discovered.length > 0
           ? `已发现 ${discovered.length} 台开启无线调试的设备，点击即可连接。`
-          : '未发现设备。请确认手机与本机在同一 Wi‑Fi，且“开发者选项 → 无线调试”处于开启状态。',
+          : '未发现设备。请确认手机与本机在同一 Wi‑Fi，且“开发者选项 → 无线调试”处于开启状态；部分机型需在路由器开启 mDNS 组播。',
       );
     } catch (error) {
       setDiscoverNote('');
@@ -607,6 +645,8 @@ function App() {
               adbMessage={adbMessage}
               scrcpyMessage={scrcpyMessage}
               logs={logs}
+              diagnosticLogPath={diagnosticLogPath}
+              openDiagnosticLog={() => void window.freeControl.openDiagnosticLog().catch((error) => notify((error as Error).message))}
               updateSetting={updateSetting}
               updateAdb={() => void updateAdb()}
               updateScrcpy={() => void updateScrcpy()}
@@ -635,6 +675,8 @@ interface SettingsPageProps {
   adbMessage: string;
   scrcpyMessage: string;
   logs: string[];
+  diagnosticLogPath: string;
+  openDiagnosticLog: () => void;
   updateSetting: <K extends keyof ScrcpySettings>(key: K, value: ScrcpySettings[K]) => void;
   updateAdb: () => void;
   updateScrcpy: () => void;
@@ -653,6 +695,8 @@ function SettingsPage({
   adbMessage,
   scrcpyMessage,
   logs,
+  diagnosticLogPath,
+  openDiagnosticLog,
   updateSetting,
   updateAdb,
   updateScrcpy,
@@ -732,6 +776,13 @@ function SettingsPage({
   if (section === 'more') {
     return (
       <div className="settings-stack">
+        <section className="settings-card">
+          <div className="section-head">
+            <div><h2>诊断日志</h2><p>仅保存在本机；记录连接阶段与错误，IP 仅保留网段，设备名称和序列号不会写入。遇到“无路由”时会自动重启 ADB 并重试一次，期间设备连接会短暂刷新。</p></div>
+            <button className="button" onClick={openDiagnosticLog}>打开日志</button>
+          </div>
+          <code className="code-block">{diagnosticLogPath || '正在获取日志路径…'}</code>
+        </section>
         <section className="settings-card">
           <h2>最近操作</h2>
           {logs.length ? <div className="log-list">{logs.map((line) => <code key={line}>{line}</code>)}</div> : <p>暂无操作记录。</p>}

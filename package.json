@@ -55,12 +55,18 @@
     "mac": {
       "icon": "build/icon.icns",
       "target": [
-        "dmg",
-        "zip"
+        "dir"
       ],
       "category": "public.app-category.utilities",
       "identity": null,
-      "minimumSystemVersion": "12.0"
+      "minimumSystemVersion": "12.0",
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "ScrcpyX 需要访问本地网络，用于发现并连接同一 Wi‑Fi 下的 Android 设备。",
+        "NSBonjourServices": [
+          "_adb._tcp",
+          "_adb-tls-connect._tcp"
+        ]
+      }
     },
     "artifactName": "${productName}-${version}-${arch}.${ext}"
   },
