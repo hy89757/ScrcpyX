@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { AndroidDevice, AppUpdateInfo, PortScanMode, ScrcpyXApi, RuntimeInfo, ScrcpySettings, ScanResult } from '../shared/types';
 import appIcon from '../../build/icon.svg';
@@ -41,6 +41,7 @@ if (isPreview) {
     { serial: '203.0.113.42:5555', model: 'Android Device', product: 'demo-wifi', connection: 'wifi', state: 'device', alias: 'Wi-Fi 示例设备', lastSeen: Date.now() },
   ];
   window.freeControl = {
+    applyScrcpySettings: async () => ({ restarted: 0, failed: 0 }),
     getDiagnosticLogPath: async () => '/tmp/scrcpyx.log',
     openDiagnosticLog: async () => undefined,
     getRuntimeInfo: async () => ({
@@ -158,6 +159,7 @@ function App() {
   const [toast, setToast] = useState('');
   const [logs, setLogs] = useState<string[]>([]);
   const [diagnosticLogPath, setDiagnosticLogPath] = useState('');
+  const previousSettings = useRef(settings);
   const [adbMessage, setAdbMessage] = useState('');
   const [scrcpyMessage, setScrcpyMessage] = useState('');
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo>({
@@ -222,6 +224,26 @@ function App() {
   useEffect(() => {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   }, [settings]);
+
+  useEffect(() => {
+    const changed = JSON.stringify(previousSettings.current) !== JSON.stringify(settings);
+    previousSettings.current = settings;
+    if (!changed || running.length === 0) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void window.freeControl.applyScrcpySettings(settings).then((result) => {
+        if (cancelled || result.restarted === 0) return;
+        notify(`已将新设置应用到 ${result.restarted} 个镜像会话（会话已重启）`);
+      }).catch((error) => {
+        if (!cancelled) notify((error as Error).message);
+      });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [settings, running.length, notify]);
 
   useEffect(() => {
     localStorage.setItem(ADDRESSES_KEY, JSON.stringify(savedAddresses));
@@ -821,6 +843,7 @@ function SettingsPage({
         <section className="settings-card">
           <h2>音频转发</h2>
           <Toggle label="转发设备音频" detail="使用 scrcpy 将 Android 音频传输到本机；需要 Android 11 或更高版本。" checked={settings.audioForwarding} onChange={(value) => updateSetting('audioForwarding', value)} />
+          <div className="hint">设置会立即保存；正在运行的镜像会自动重启以应用变更，画面会短暂中断。</div>
           {!settings.audioForwarding && <div className="hint">启动镜像时将使用 --no-audio，不传输设备声音。</div>}
         </section>
       )}

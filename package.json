@@ -1,6 +1,6 @@
 {
   "name": "scrcpyx",
-  "version": "1.0.0",
+  "version": "2026.12.30",
   "private": true,
   "description": "Local Android device control center powered by ADB and scrcpy",
   "main": "dist/main/main.js",

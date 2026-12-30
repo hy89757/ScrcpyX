@@ -22,6 +22,11 @@ export interface ScrcpySettings {
   recordDirectory: string;
 }
 
+export interface ScrcpySettingsApplyResult {
+  restarted: number;
+  failed: number;
+}
+
 export interface RuntimeInfo {
   adbPath: string | null;
   adbVersion: string | null;
@@ -53,6 +58,7 @@ export interface AppUpdateInfo {
 }
 
 export interface ScrcpyXApi {
+  applyScrcpySettings(settings: ScrcpySettings): Promise<ScrcpySettingsApplyResult>;
   getDiagnosticLogPath(): Promise<string>;
   openDiagnosticLog(): Promise<void>;
   getRuntimeInfo(): Promise<RuntimeInfo>;

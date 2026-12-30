@@ -30,11 +30,13 @@ const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const deviceAliases = new Map<string, string>();
 const scrcpyProcesses = new Map<string, ReturnType<typeof spawn>>();
 const scrcpyExitPromises = new Map<string, Promise<void>>();
+const scrcpyRestarts = new Set<string>();
 let mainWindow: BrowserWindow | null = null;
 let preferencePath = '';
 let appUpdateDownloaded = false;
 let lastDeviceSummary: string | null = null;
 let adbServerRestart: Promise<void> | null = null;
+let scrcpySettingsUpdate: Promise<void> = Promise.resolve();
 
 function sendAppUpdate(update: AppUpdateInfo): void {
   mainWindow?.webContents.send('app-update-status', update);
@@ -713,25 +715,30 @@ async function startScrcpy(serial: string, input: ScrcpySettings): Promise<numbe
     }
   });
   child.once('exit', (code, signal) => {
+    const restarting = scrcpyRestarts.delete(serial);
     void (async () => {
       const cleanupErrors: string[] = [];
-      for (const keyCode of ['KEYCODE_HOME', 'KEYCODE_SLEEP']) {
-        try {
-          await run(adbPath(), ['-s', serial, 'shell', 'input', 'keyevent', keyCode]);
-        } catch (error) {
-          cleanupErrors.push(`${keyCode} 失败：${(error as Error).message}`);
+      if (!restarting) {
+        for (const keyCode of ['KEYCODE_HOME', 'KEYCODE_SLEEP']) {
+          try {
+            await run(adbPath(), ['-s', serial, 'shell', 'input', 'keyevent', keyCode]);
+          } catch (error) {
+            cleanupErrors.push(`${keyCode} 失败：${(error as Error).message}`);
+          }
         }
       }
       const output = [
         code !== 0 || signal ? processOutput.trim() : '',
         ...cleanupErrors,
       ].filter(Boolean).join('\n');
-      mainWindow?.webContents.send('scrcpy-exit', {
-        serial,
-        code,
-        signal,
-        error: output || undefined,
-      });
+      if (!restarting) {
+        mainWindow?.webContents.send('scrcpy-exit', {
+          serial,
+          code,
+          signal,
+          error: output || undefined,
+        });
+      }
       scrcpyProcesses.delete(serial);
       scrcpyExitPromises.delete(serial);
       resolveExitCleanup();
@@ -750,12 +757,40 @@ async function startScrcpy(serial: string, input: ScrcpySettings): Promise<numbe
   return child.pid ?? 0;
 }
 
-async function stopScrcpy(serial: string): Promise<void> {
+async function stopScrcpy(serial: string, restarting = false): Promise<void> {
   validateSerial(serial);
   const child = scrcpyProcesses.get(serial);
   if (!child) return;
+  if (restarting) scrcpyRestarts.add(serial);
   child.kill();
   await scrcpyExitPromises.get(serial);
+}
+
+async function applyScrcpySettings(input: ScrcpySettings): Promise<{ restarted: number; failed: number }> {
+  const settings = validateScrcpySettings(input);
+  const operation = scrcpySettingsUpdate.then(async () => {
+    let restarted = 0;
+    let failed = 0;
+    const serials = Array.from(scrcpyProcesses.keys());
+    for (const serial of serials) {
+      try {
+        await stopScrcpy(serial, true);
+        await assertConnected(serial);
+        await startScrcpy(serial, settings);
+        restarted += 1;
+      } catch (error) {
+        failed += 1;
+        mainWindow?.webContents.send('scrcpy-exit', {
+          serial,
+          error: `设置已保存，但镜像未能应用新设置：${(error as Error).message}`,
+        });
+      }
+    }
+    writeDiagnosticLog('scrcpy-settings-applied', { restarted, failed });
+    return { restarted, failed };
+  });
+  scrcpySettingsUpdate = operation.then(() => undefined, () => undefined);
+  return operation;
 }
 
 function download(
@@ -1128,6 +1163,7 @@ function registerIpc(): void {
     await assertConnected(serial);
     return startScrcpy(serial, settings);
   });
+  ipcMain.handle('scrcpy-settings-apply', (_event, settings: ScrcpySettings) => applyScrcpySettings(settings));
   ipcMain.handle('scrcpy-stop', (_event, serial: string) => stopScrcpy(serial));
   ipcMain.handle('adb-update', installAdbUpdate);
   ipcMain.handle('scrcpy-update', installScrcpyUpdate);

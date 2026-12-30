@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { AppUpdateInfo, ScrcpyXApi, ScrcpySettings } from '../shared/types';
 
 const api: ScrcpyXApi = {
+  applyScrcpySettings: (settings) => ipcRenderer.invoke('scrcpy-settings-apply', settings),
   getDiagnosticLogPath: () => ipcRenderer.invoke('diagnostic-log-path'),
   openDiagnosticLog: () => ipcRenderer.invoke('diagnostic-log-open'),
   getRuntimeInfo: () => ipcRenderer.invoke('runtime-info'),
